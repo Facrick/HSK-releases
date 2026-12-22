@@ -1,0 +1,44 @@
+name: Publish signed HSK
+on:
+  push:
+    branches: ['incoming/**']
+permissions:
+  contents: write
+concurrency:
+  group: publish-hsk
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify the production APK and publish both assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          signer=b073d65b2e64c80e424a705b72f33eb01c6b9678966e59a194725c6c33f373bd
+          certs=$("$tools/apksigner" verify --min-sdk-version 31 --print-certs HSK.apk)
+          test "$(sed -n 's/^Signer #[0-9]* certificate SHA-256 digest: //p' <<<"$certs")" = "$signer"
+          badging=$("$tools/aapt2" dump badging HSK.apk)
+          version=$(jq -er .versionName update.json)
+          code=$(jq -er .versionCode update.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$code" =~ ^[1-9][0-9]*$ ]]
+          [[ "$badging" == "package: name='ru.hsk.stock' versionCode='$code' versionName='$version' "* ]]
+          test "$(jq -r .signerSha256 update.json)" = "$signer"
+          test "$(jq -r .sha256 update.json)" = "$(sha256sum HSK.apk | cut -d' ' -f1)"
+          test "$(jq -r .size update.json)" = "$(stat -c %s HSK.apk)"
+          gh release download --pattern update.json --output previous.json
+          previous=$(jq -er .versionCode previous.json)
+          if (( code > previous )); then
+            gh release create "v$version" HSK.apk update.json --target main --latest \
+              --title "HSK $version" --notes-file notes.md
+          elif ! cmp -s previous.json update.json; then
+            echo "Refusing to overwrite an existing or newer release"
+            exit 1
+          fi
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
